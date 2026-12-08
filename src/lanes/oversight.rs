@@ -42,17 +42,26 @@ impl<R: Runtime> Lanes<R> {
     ) -> Result<String, String> {
         let r: ReportInput = p::parse::<ReportInput>(input).map_err(|e| format!("report: {e}"))?;
         evidence::check_report(&r)?;
-        let uploads = attach::of_report(rec, &r.attach)?;
+        let attached = attach::of_report(rec, &r.attach)?;
+        let uploads = attached.uploads;
+        let omitted_count = attached.omitted_count;
         let needs = r.needs.map(evidence::Needs::as_str);
         let text = r.text.trim();
         let cataly = self.cataly_thread(rec);
+        let language = self.cfg().hub.language;
+        let omitted_note = attach::worker_omitted_note(omitted_count, language);
         let relay = if cataly {
             HELD_FOR_CATALY
         } else {
             "not posted"
         };
-        let stored =
-            json!({ "files": [], "calls": [], "attach": uploads, "needs": needs }).to_string();
+        let mut stored = json!({ "files": [], "calls": [], "attach": uploads, "needs": needs });
+        if omitted_count > 0
+            && let Some(map) = stored.as_object_mut()
+        {
+            map.insert("omitted_count".into(), json!(omitted_count));
+        }
+        let stored = stored.to_string();
         // Keep the old report row readable after a rollback. Its kind is no longer a policy input.
         let kind = "progress".to_string();
         let write = LaneWrite::Report {
@@ -82,6 +91,7 @@ impl<R: Runtime> Lanes<R> {
             text,
             number,
             !uploads.is_empty(),
+            &omitted_note,
             cataly,
             r.needs,
         ));
@@ -98,14 +108,7 @@ impl<R: Runtime> Lanes<R> {
             evidence: stored,
         };
         let at = row.at_ms;
-        let files = match (uploads.len(), cataly) {
-            (0, false) => String::new(),
-            (n, false) => format!("; {n} file(s) attached for the thread post"),
-            (0, true) => "; not posted: Cataly posts in this thread".to_string(),
-            (n, true) => {
-                format!("; {n} attachment(s) available to Cataly; not posted to the thread")
-            }
-        };
+        let files = report_files_note(uploads.len(), omitted_count, cataly);
         if !cataly {
             // The post can outlast the tool's answer deadline (Discord retries, uploads): it goes
             // on its own task after the lane's previous report post, and its outcome lands in the
@@ -174,8 +177,9 @@ impl<R: Runtime> Lanes<R> {
                 .get_mut("attach")
                 .and_then(|v| serde_json::from_value(v.take()).ok())
                 .unwrap_or_default();
+            let omitted_count = attach::omitted_count_of_evidence(&row.evidence);
             if self.cataly_thread(&rec) {
-                self.hold_unposted_progress(&rec, &row, needs, !uploads.is_empty())
+                self.hold_unposted_progress(&rec, &row, needs, !uploads.is_empty(), omitted_count)
                     .await;
             } else {
                 self.relay(&rec, &row, needs, &uploads).await;
@@ -190,15 +194,18 @@ impl<R: Runtime> Lanes<R> {
         row: &ReportRow,
         needs: Option<Needs>,
         has_attachments: bool,
+        omitted_count: usize,
     ) {
         let Some(thread) = &rec.thread else {
             return;
         };
+        let omitted_note = attach::worker_omitted_note(omitted_count, self.cfg().hub.language);
         let emit = report_event(
             &rec.key,
             &row.text,
             row.number,
             has_attachments,
+            &omitted_note,
             true,
             needs,
         );
@@ -253,7 +260,8 @@ impl<R: Runtime> Lanes<R> {
             let _ = self.env.store.lanes(set("held: no thread".into())).await;
             return;
         };
-        let language = self.cfg().hub.language;
+        let cfg = self.cfg();
+        let language = cfg.hub.language;
         let (head, mark) = match (language, needs) {
             (Language::Korean, None) => ("작업 세션 소식", ""),
             (Language::Korean, Some(Needs::Owner)) => ("작업 세션 소식", "[주인님 답 필요] "),
@@ -263,10 +271,24 @@ impl<R: Runtime> Lanes<R> {
             (Language::English, Some(Needs::Lead)) => ("Work session update", "[needs: cataly] "),
         };
         let (files, left_out) = attach::load(uploads, language);
-        let text = format!(
+        let omitted_count = attach::omitted_count_of_evidence(&row.evidence);
+        let base_text = format!(
             "{head}: {mark}{}{left_out}",
             evidence::thread_text(&row.text)
         );
+        let worker_note = attach::worker_omitted_note(omitted_count, language);
+        let text = if worker_note.is_empty() {
+            base_text
+        } else {
+            let with_note = format!("{base_text}{worker_note}");
+            if crate::relay::text::check(&with_note, &cfg.outgoing).is_ok()
+                || crate::relay::text::check(&base_text, &cfg.outgoing).is_err()
+            {
+                with_note
+            } else {
+                base_text
+            }
+        };
         let seed = format!("lane-report:{}:{}", row.key, row.number);
         let outcome = self.env.threads.post(thread, &text, &seed, &files).await;
         let relay = match &outcome {
@@ -476,8 +498,17 @@ impl<R: Runtime> Lanes<R> {
 /// thread, and carries the whole masked text as its body, since the event's own text is cut and the
 /// thread never shows it.
 fn to_cataly(key: &str, text: &str) -> Emit {
-    let masked = crate::sys::secrets::mask(text);
-    let shown = evidence::cut(&evidence::display(&masked), super::WAKE_TEXT);
+    to_cataly_with_note(key, text, "")
+}
+
+fn to_cataly_with_note(key: &str, text: &str, omitted_note: &str) -> Emit {
+    let full = if omitted_note.is_empty() {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(format!("{text}{omitted_note}"))
+    };
+    let masked = crate::sys::secrets::mask(&full);
+    let shown = wake_summary(key, text, omitted_note);
     let mut event = Emit::new(EventKind::WorkMessage, Severity::Info, true, key)
         .with("lane", key)
         .with("text", shown)
@@ -486,16 +517,60 @@ fn to_cataly(key: &str, text: &str) -> Emit {
     event
 }
 
+fn cut_to_fit(s: &str, max_total: usize) -> String {
+    if s.chars().count() <= max_total {
+        return s.to_string();
+    }
+    evidence::cut(s, max_total.saturating_sub(" (truncated)".chars().count()))
+}
+
+fn wake_summary(key: &str, text: &str, omitted_note: &str) -> String {
+    let body = evidence::display(&crate::sys::secrets::mask(text));
+    let note = evidence::display(&crate::sys::secrets::mask(omitted_note));
+    if note.is_empty() {
+        return evidence::cut(&body, super::WAKE_TEXT);
+    }
+    let budget = crate::jobs::event::TEXT_MAX
+        .saturating_sub("work session : ".len() + key.chars().count())
+        .min(super::WAKE_TEXT);
+    if body.chars().count() + 1 + note.chars().count() <= budget {
+        return format!("{body} {note}");
+    }
+    let suffix_budget = budget.saturating_sub(budget / 3 + 1);
+    let shown_note = cut_to_fit(&note, suffix_budget);
+    let body_budget = budget.saturating_sub(shown_note.chars().count() + 1);
+    let shown_body = cut_to_fit(&body, body_budget);
+    format!("{shown_body} {shown_note}")
+}
+
+fn report_files_note(uploads: usize, omitted_count: usize, cataly: bool) -> String {
+    match (uploads, omitted_count, cataly) {
+        (0, 0, false) => String::new(),
+        (n, 0, false) => format!("; {n} file(s) attached for the thread post"),
+        (0, 0, true) => "; not posted: Cataly posts in this thread".to_string(),
+        (n, 0, true) => {
+            format!("; {n} attachment(s) available to Cataly; not posted to the thread")
+        }
+        (_, m, false) => format!(
+            "; omitted {m} worker attachment(s) (a work session on a worker PC cannot attach its files)"
+        ),
+        (_, m, true) => format!(
+            "; not posted: Cataly posts in this thread; omitted {m} worker attachment(s) (a work session on a worker PC cannot attach its files)"
+        ),
+    }
+}
+
 fn report_event(
     key: &str,
     text: &str,
     number: i64,
     has_attachments: bool,
+    omitted_note: &str,
     cataly: bool,
     needs: Option<Needs>,
 ) -> Emit {
     let event = if cataly {
-        let event = to_cataly(key, text);
+        let event = to_cataly_with_note(key, text, omitted_note);
         // Carry only the report identity. The lead reads its validated paths from the report row.
         if has_attachments {
             event.with("report_number", number)
@@ -503,10 +578,7 @@ fn report_event(
             event
         }
     } else {
-        let shown = evidence::cut(
-            &evidence::display(&crate::sys::secrets::mask(text)),
-            super::WAKE_TEXT,
-        );
+        let shown = wake_summary(key, text, omitted_note);
         Emit::new(EventKind::WorkMessage, Severity::Info, needs.is_some(), key)
             .with("lane", key)
             .with("text", shown)

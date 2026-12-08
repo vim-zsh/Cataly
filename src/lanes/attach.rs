@@ -286,6 +286,32 @@ pub(crate) fn of_evidence(evidence: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Total count of worker-PC attachments omitted when a report was recorded; 0 when none were
+/// omitted.
+pub(crate) fn omitted_count_of_evidence(evidence: &str) -> usize {
+    serde_json::from_str::<Value>(evidence)
+        .ok()
+        .and_then(|v| v.get("omitted_count")?.as_u64())
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(0)
+}
+
+/// Note recording the count of worker-PC files omitted from a report (empty when 0), in the
+/// owner's language.
+pub(crate) fn worker_omitted_note(omitted_count: usize, language: Language) -> String {
+    if omitted_count == 0 {
+        return String::new();
+    }
+    match language {
+        Language::Korean => {
+            format!("\n-# 첨부하지 못한 파일 {omitted_count}개(워커 PC 파일은 첨부할 수 없음)")
+        }
+        Language::English => {
+            format!("\n-# not attached ({omitted_count} worker PC file(s) cannot be attached)")
+        }
+    }
+}
+
 /// A stable selection from one held report. The private notice can mask its display path without
 /// making the name the lead passes to `answer` unusable (notably under the owner's home).
 const REPORT_FILE: &str = "report-file:";
@@ -371,11 +397,26 @@ impl<R: Runtime> Lanes<R> {
     }
 }
 
+/// Attachments resolved for one report: local file paths ready to post, or the omitted count when
+/// the lane runs on a worker PC whose files the hub cannot read directly.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct ReportAttach {
+    pub(super) uploads: Vec<String>,
+    pub(super) omitted_count: usize,
+}
+
 /// A lane's files for a report (EVR req. 64-65): only into its Discord thread, only from its
-/// working directory and worktrees on this machine. Their canonical paths.
-pub(super) fn of_report(rec: &Record, given: &[String]) -> Result<Vec<String>, String> {
+/// working directory and worktrees on this machine. Worker lanes omit attachments and record only
+/// the omitted count instead of failing the report so report text and `needs` are never lost.
+pub(super) fn of_report(rec: &Record, given: &[String]) -> Result<ReportAttach, String> {
     if given.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ReportAttach::default());
+    }
+    if rec.worker.is_some() {
+        return Ok(ReportAttach {
+            uploads: Vec::new(),
+            omitted_count: given.len(),
+        });
     }
     if !rec
         .thread
@@ -386,12 +427,12 @@ pub(super) fn of_report(rec: &Record, given: &[String]) -> Result<Vec<String>, S
             "attach: files post only into the work session's Discord thread, and this work session has none".into(),
         );
     }
-    if rec.worker.is_some() {
-        return Err("attach: a work session on a worker PC cannot attach its files".into());
-    }
     let mut roots = vec![PathBuf::from(&rec.cwd)];
     roots.extend(rec.worktrees.iter().map(PathBuf::from));
-    check(given, Some(Path::new(&rec.cwd)), &roots)
+    Ok(ReportAttach {
+        uploads: check(given, Some(Path::new(&rec.cwd)), &roots)?,
+        omitted_count: 0,
+    })
 }
 
 #[cfg(test)]
@@ -580,6 +621,90 @@ mod tests {
         let evidence = serde_json::json!({ "files": [], "attach": named }).to_string();
         assert_eq!(of_evidence(&evidence), named);
         assert_eq!(of_evidence("{\"files\":[]}"), Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn worker_record(root: &Path) -> Record {
+        let config = crate::config::Config::default();
+        let input = super::super::record::OpenInput {
+            key: "w-1".into(),
+            title: "Worker".into(),
+            brief: Some("Work.".into()),
+            model: Some("fake/primary".into()),
+            cwd: Some(root.display().to_string()),
+            thread: Some("discord:100000000000000001".into()),
+            checks: serde_json::json!([{ "kind": "command", "argv": ["true"] }]),
+            ..super::super::record::OpenInput::default()
+        };
+        let valid = super::super::record::validate(&input, &config.lanes).unwrap();
+        let mut rec = Lanes::<crate::host::headless::Headless>::build(&valid, &config, "r1".into());
+        rec.worker = Some("box".into());
+        rec
+    }
+
+    #[test]
+    fn worker_report_omits_attachments_without_failing() {
+        let root = dir();
+        let mut rec = worker_record(&root);
+
+        let empty = of_report(&rec, &[]).unwrap();
+        assert_eq!(empty, ReportAttach::default());
+        assert_eq!(worker_omitted_note(0, Language::Korean), "");
+        assert_eq!(worker_omitted_note(0, Language::English), "");
+        assert_eq!(omitted_count_of_evidence("{}"), 0);
+
+        let one = of_report(&rec, &["shots/preview.png".to_string()]).unwrap();
+        assert_eq!(one.uploads, Vec::<String>::new());
+        assert_eq!(one.omitted_count, 1);
+        assert_eq!(
+            worker_omitted_note(one.omitted_count, Language::Korean),
+            "\n-# 첨부하지 못한 파일 1개(워커 PC 파일은 첨부할 수 없음)"
+        );
+        assert_eq!(
+            worker_omitted_note(one.omitted_count, Language::English),
+            "\n-# not attached (1 worker PC file(s) cannot be attached)"
+        );
+
+        let ten: Vec<String> = (0..10).map(|i| format!("f{i}.png")).collect();
+        let resolved_ten = of_report(&rec, &ten).unwrap();
+        assert_eq!(resolved_ten.omitted_count, 10);
+
+        let mut fifteen: Vec<String> = vec![
+            "https://user:pass@host/a.png".into(),
+            "db_password=123".into(),
+            "my_token=abc".into(),
+            "TODO.png".into(),
+        ];
+        fifteen.extend((0..11).map(|i| format!("extra-{i}.png")));
+        let resolved_fifteen = of_report(&rec, &fifteen).unwrap();
+        assert_eq!(resolved_fifteen.uploads, Vec::<String>::new());
+        assert_eq!(resolved_fifteen.omitted_count, 15);
+        assert_eq!(
+            worker_omitted_note(resolved_fifteen.omitted_count, Language::Korean),
+            "\n-# 첨부하지 못한 파일 15개(워커 PC 파일은 첨부할 수 없음)"
+        );
+        assert_eq!(
+            worker_omitted_note(resolved_fifteen.omitted_count, Language::English),
+            "\n-# not attached (15 worker PC file(s) cannot be attached)"
+        );
+        let counted_evidence = serde_json::json!({
+            "files": [],
+            "attach": [],
+            "omitted_count": 15,
+        })
+        .to_string();
+        assert_eq!(omitted_count_of_evidence(&counted_evidence), 15);
+
+        // Worker report without a Discord thread still omits instead of failing the report.
+        rec.thread = None;
+        let no_thread_worker = of_report(&rec, &["shots/a.png".to_string()]).unwrap();
+        assert_eq!(no_thread_worker.uploads, Vec::<String>::new());
+        assert_eq!(no_thread_worker.omitted_count, 1);
+
+        // Local lanes without a Discord thread keep the existing refusal.
+        rec.worker = None;
+        let err = of_report(&rec, &["shots/a.png".to_string()]).unwrap_err();
+        assert!(err.contains("Discord thread"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

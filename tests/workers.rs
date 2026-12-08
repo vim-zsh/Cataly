@@ -2166,3 +2166,502 @@ fn worker_close_without_durable_reap_keeps_worktree() {
     );
     hub.stop();
 }
+
+fn setup_worker_thread_hub(
+    extra: &str,
+    key: &str,
+    thread: Option<&str>,
+) -> (FakeDiscord, TestHub, WorkerBox, String, Value) {
+    let fake = FakeDiscord::start();
+    let (mut hub, repo) = lane_hub(extra);
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    fake.thread(THREAD, CH);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!("{config}{}", fake.config(&token, OWNER, &[CH])));
+    let w = WorkerBox::new(&hub, "box", 22);
+    let hub_id = enrol(&hub, &w, "dev@box", &[]);
+    start(&mut hub);
+    let mut params = json!({
+        "key": key,
+        "title": format!("Worker {key}"),
+        "brief": "Work.",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "cwd": repo,
+        "worker": "box",
+    });
+    if let Some(t) = thread {
+        params["thread"] = json!(t);
+    }
+    let opened = lane(&hub, "open", &params).unwrap();
+    assert_eq!(opened["outcome"], "started", "{opened}");
+    let rec = record(&hub, key);
+    (fake, hub, w, hub_id, rec)
+}
+
+fn connect_worker_bridge(w: &WorkerBox, hub_id: &str, rec: &Value) -> Bridge {
+    let key = w.bridge_key(&rec["session_id"]);
+    let hello = json!({
+        "ext": 1,
+        "key": key,
+        "session": rec["session_id"],
+        "agent": "main",
+        "renamed_tools": true
+    });
+    let (lb, welcome) = Bridge::connect(&w.socket(hub_id), hello);
+    assert_eq!(welcome["role"], "lane", "{welcome}");
+    lb
+}
+
+#[test]
+fn worker_report_with_attach_omits_files_and_relays_korean_note() {
+    let thread = format!("discord:{THREAD}");
+    let (fake, mut hub, w, hub_id, rec) = setup_worker_thread_hub(
+        "[outgoing]\nplaceholder_words = [\"TODO\"]\n",
+        "w-att-1",
+        Some(&thread),
+    );
+    let mut lb = connect_worker_bridge(&w, &hub_id, &rec);
+    let mut attach = vec![
+        "shots/스크린샷 1.png".to_string(),
+        "https://user:pass@host/a.png".to_string(),
+        "db_password=123".to_string(),
+        "my_token=abc".to_string(),
+        "TODO.png".to_string(),
+    ];
+    attach.extend((0..10).map(|i| format!("extra-{i}.png")));
+    let reply = lb.tool(
+        "r1",
+        "cataly_work",
+        &rec["session_id"],
+        json!({ "op": "report", "text": "built on box", "needs": "owner", "attach": attach }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+    let reply_text = reply["text"].as_str().unwrap();
+    assert!(
+        reply_text.contains(
+            "omitted 15 worker attachment(s) (a work session on a worker PC cannot attach its files)"
+        ) && !reply_text.contains("스크린샷")
+            && !reply_text.contains("pass@host")
+            && !reply_text.contains("db_password")
+            && !reply_text.contains("my_token")
+            && !reply_text.contains("TODO")
+            && !reply_text.contains("extra-"),
+        "{reply}"
+    );
+    let posted = fake.wait(WAIT, |f| {
+        f.calls("POST", &format!("/channels/{THREAD}/messages"))
+            .into_iter()
+            .find(|m| {
+                m.body["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("built on box"))
+            })
+    });
+    assert!(posted.files.is_empty(), "{posted:?}");
+    let content = posted.body["content"].as_str().unwrap();
+    assert!(
+        content.contains("작업 세션 소식: [주인님 답 필요] built on box")
+            && content.contains("-# 첨부하지 못한 파일 15개(워커 PC 파일은 첨부할 수 없음)")
+            && !content.contains("스크린샷")
+            && !content.contains("pass@host")
+            && !content.contains("db_password")
+            && !content.contains("my_token")
+            && !content.contains("TODO")
+            && !content.contains("extra-"),
+        "{content}"
+    );
+    let reports = hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({ "key": "w-att-1" })).unwrap();
+        (rows[0]["relay"] == "posted").then_some(rows)
+    });
+    assert_eq!(reports[0]["text"], "built on box");
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let ev_json: String = db
+        .query_row(
+            "SELECT evidence FROM reports WHERE key = 'w-att-1' ORDER BY number DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        !ev_json.contains("스크린샷")
+            && !ev_json.contains("pass@host")
+            && !ev_json.contains("db_password")
+            && !ev_json.contains("my_token")
+            && !ev_json.contains("TODO")
+            && !ev_json.contains("extra-")
+            && !ev_json.contains("omitted_attach"),
+        "{ev_json}"
+    );
+    let ev: Value = serde_json::from_str(&ev_json).unwrap();
+    assert_eq!(ev["omitted_count"], 15);
+    drop(lb);
+    hub.stop();
+}
+
+#[test]
+fn worker_report_zero_and_ten_attachments_respect_outgoing_and_keep_clean() {
+    let thread = format!("discord:{THREAD}");
+    let (fake, mut hub, w, hub_id, rec) = setup_worker_thread_hub(
+        "[outgoing]\nplaceholder_words = [\"TODO\"]\n",
+        "w-att-0",
+        Some(&thread),
+    );
+    let mut lb = connect_worker_bridge(&w, &hub_id, &rec);
+    let empty_reply = lb.tool(
+        "r0",
+        "cataly_work",
+        &rec["session_id"],
+        json!({ "op": "report", "text": "zero files", "attach": [] }),
+    );
+    assert_eq!(empty_reply["error"], false, "{empty_reply}");
+    assert!(
+        !empty_reply["text"].as_str().unwrap().contains("omitted"),
+        "{empty_reply}"
+    );
+    let ten: Vec<String> = std::iter::once("TODO.png".to_string())
+        .chain((0..9).map(|i| format!("img-{i}.png")))
+        .collect();
+    let ten_reply = lb.tool(
+        "r1",
+        "cataly_work",
+        &rec["session_id"],
+        json!({ "op": "report", "text": "ten files", "attach": ten }),
+    );
+    assert_eq!(ten_reply["error"], false, "{ten_reply}");
+    assert!(
+        ten_reply["text"]
+            .as_str()
+            .unwrap()
+            .contains("omitted 10 worker attachment(s)"),
+        "{ten_reply}"
+    );
+    let posted_ten = fake.wait(WAIT, |f| {
+        f.calls("POST", &format!("/channels/{THREAD}/messages"))
+            .into_iter()
+            .find(|m| {
+                m.body["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("ten files"))
+            })
+    });
+    let content = posted_ten.body["content"].as_str().unwrap();
+    assert!(
+        content.contains("-# 첨부하지 못한 파일 10개(워커 PC 파일은 첨부할 수 없음)")
+            && !content.contains("TODO")
+            && !content.contains("img-"),
+        "{content}"
+    );
+    let reports = hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({ "key": "w-att-0" })).unwrap();
+        (rows.as_array().is_some_and(|a| a.len() == 2)
+            && rows[0]["relay"] == "posted"
+            && rows[1]["relay"] == "posted")
+            .then_some(rows)
+    });
+    assert_eq!(reports[0]["text"], "zero files");
+    assert_eq!(reports[1]["text"], "ten files");
+    drop(lb);
+    hub.stop();
+}
+
+#[test]
+fn worker_report_omits_note_when_outgoing_bans_note_character_only() {
+    let thread = format!("discord:{THREAD}");
+    let (fake, mut hub, w, hub_id, rec) = setup_worker_thread_hub(
+        "[outgoing]\nbanned_characters = [\"#\"]\n",
+        "w-att-ban-1",
+        Some(&thread),
+    );
+    let mut lb = connect_worker_bridge(&w, &hub_id, &rec);
+    let reply = lb.tool(
+        "r1",
+        "cataly_work",
+        &rec["session_id"],
+        json!({ "op": "report", "text": "clean worker update", "attach": ["a.png"] }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+    assert!(
+        reply["text"]
+            .as_str()
+            .unwrap()
+            .contains("omitted 1 worker attachment(s)"),
+        "{reply}"
+    );
+    let posted = fake.wait(WAIT, |f| {
+        f.calls("POST", &format!("/channels/{THREAD}/messages"))
+            .into_iter()
+            .find(|m| {
+                m.body["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("clean worker update"))
+            })
+    });
+    let content = posted.body["content"].as_str().unwrap();
+    assert_eq!(content, "작업 세션 소식: clean worker update");
+    let reports = hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({ "key": "w-att-ban-1" })).unwrap();
+        (rows[0]["relay"] == "posted").then_some(rows)
+    });
+    assert_eq!(reports[0]["text"], "clean worker update");
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let ev_json: String = db
+        .query_row(
+            "SELECT evidence FROM reports WHERE key = 'w-att-ban-1' ORDER BY number DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let ev: Value = serde_json::from_str(&ev_json).unwrap();
+    assert_eq!(ev["omitted_count"], 1);
+    drop(lb);
+    hub.stop();
+}
+
+#[test]
+fn worker_report_still_rejects_body_violating_outgoing_banned_character() {
+    let thread = format!("discord:{THREAD}");
+    let (fake, mut hub, w, hub_id, rec) = setup_worker_thread_hub(
+        "[outgoing]\nbanned_characters = [\"#\"]\n",
+        "w-att-ban-2",
+        Some(&thread),
+    );
+    let mut lb = connect_worker_bridge(&w, &hub_id, &rec);
+    let reply = lb.tool(
+        "r1",
+        "cataly_work",
+        &rec["session_id"],
+        json!({ "op": "report", "text": "issue #123", "attach": ["a.png"] }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+    let reports = hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({ "key": "w-att-ban-2" })).unwrap();
+        rows[0]["relay"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("failed:"))
+            .then_some(rows)
+    });
+    assert_eq!(reports[0]["text"], "issue #123");
+    assert!(
+        !fake
+            .calls("POST", &format!("/channels/{THREAD}/messages"))
+            .iter()
+            .any(|m| {
+                m.body["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("issue #123"))
+            }),
+        "body violating [outgoing] must still be refused"
+    );
+    hub.stop();
+}
+
+#[test]
+fn worker_report_with_attach_in_cataly_thread_holds_english_omitted_note() {
+    let thread = format!("discord:{THREAD}");
+    let (fake, mut hub, w, hub_id, rec) = setup_worker_thread_hub(
+        "[hub]\nlanguage = \"en\"\n[cataly]\nmodel = \"fake/chat\"\nautostart = false\nwork_threads = \"cataly\"\n",
+        "w-att-2",
+        Some(&thread),
+    );
+    let mut lb = connect_worker_bridge(&w, &hub_id, &rec);
+    let reply = lb.tool(
+        "r1",
+        "cataly_work",
+        &rec["session_id"],
+        json!({
+            "op": "report",
+            "text": "held update",
+            "needs": "cataly",
+            "attach": ["shots/preview.png"]
+        }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+    let reply_text = reply["text"].as_str().unwrap();
+    assert!(
+        reply_text
+            .contains("not posted: Cataly posts in this thread; omitted 1 worker attachment(s)")
+            && !reply_text.contains("preview.png"),
+        "{reply}"
+    );
+    let reports = lane(&hub, "reports", &json!({ "key": "w-att-2" })).unwrap();
+    assert_eq!(reports[0]["relay"], "held: Cataly's thread");
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let (ev_text, fields, body): (String, String, Option<String>) = hub.until(WAIT, || {
+        let mut q = db
+            .prepare(
+                "SELECT json_extract(fields, '$.text'), fields, body FROM events \
+                 WHERE kind = 'work.message' AND subject = 'w-att-2' \
+                 AND instr(COALESCE(body, ''), 'held update') > 0 ORDER BY id DESC LIMIT 1",
+            )
+            .unwrap();
+        q.query_row([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .ok()
+    });
+    let fields: Value = serde_json::from_str(&fields).unwrap();
+    assert_eq!(fields["thread"], "cataly");
+    assert_eq!(fields["needs"], "lead");
+    assert_eq!(fields.get("report_number"), None);
+    assert!(
+        ev_text.contains("not attached (1 worker PC file(s) cannot be attached)")
+            && !ev_text.contains("preview.png"),
+        "{ev_text}"
+    );
+    assert!(
+        body.as_deref().is_some_and(|b| {
+            b.contains("held update")
+                && b.contains("-# not attached (1 worker PC file(s) cannot be attached)")
+                && !b.contains("preview.png")
+        }),
+        "{body:?}"
+    );
+    assert!(
+        fake.calls("POST", &format!("/channels/{THREAD}/messages"))
+            .is_empty(),
+        "Cataly thread must stay unposted"
+    );
+    drop(lb);
+    hub.stop();
+}
+
+#[test]
+fn worker_report_without_thread_and_long_text_keeps_omitted_note_in_wake() {
+    let (_fake, mut hub, w, hub_id, rec) = setup_worker_thread_hub("", "w-att-3", None);
+    let mut lb = connect_worker_bridge(&w, &hub_id, &rec);
+    let long_text = format!("long summary {}", "x".repeat(650));
+    let reply = lb.tool(
+        "r1",
+        "cataly_work",
+        &rec["session_id"],
+        json!({
+            "op": "report",
+            "text": long_text,
+            "needs": "cataly",
+            "attach": ["https://user:pass@host/a.png", "my_token=secret_val"]
+        }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+    let reports = hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({ "key": "w-att-3" })).unwrap();
+        (rows[0]["relay"] == "held: no thread").then_some(rows)
+    });
+    assert_eq!(reports.as_array().unwrap().len(), 1);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let (ev_row_text, ev_field_text): (String, String) = hub.until(WAIT, || {
+        db.query_row(
+            "SELECT text, json_extract(fields, '$.text') FROM events \
+             WHERE kind = 'work.message' AND subject = 'w-att-3' ORDER BY id DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()
+    });
+    assert!(ev_row_text.chars().count() <= 400, "{ev_row_text}");
+    assert!(ev_field_text.chars().count() <= 400, "{ev_field_text}");
+    for rendered in [&ev_row_text, &ev_field_text] {
+        assert!(
+            rendered.contains("첨부하지 못한 파일 2개(워커 PC 파일은 첨부할 수 없음)")
+                && !rendered.contains("pass@host")
+                && !rendered.contains("secret_val"),
+            "{rendered}"
+        );
+    }
+    hub.stop();
+}
+
+#[test]
+fn worker_unposted_progress_recovery_restores_omitted_count() {
+    let thread = format!("discord:{THREAD}");
+    let (fake, mut hub, _w, _hub_id, rec) = setup_worker_thread_hub("", "w-att-4", Some(&thread));
+    let run = rec["run_id"].as_str().unwrap().to_string();
+    hub.stop();
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.execute(
+        "INSERT INTO reports (key, number, run_id, at_ms, kind, text, summary, evidence, new_items, relay) \
+         VALUES ('w-att-4', 1, ?1, 1, 'progress', 'recovered update', NULL, ?2, 0, 'not posted')",
+        rusqlite::params![
+            run,
+            json!({
+                "files": [],
+                "calls": [],
+                "attach": [],
+                "omitted_count": 12,
+                "needs": "owner"
+            })
+            .to_string(),
+        ],
+    )
+    .unwrap();
+    drop(db);
+    start(&mut hub);
+    let posted = fake.wait(WAIT, |f| {
+        f.calls("POST", &format!("/channels/{THREAD}/messages"))
+            .into_iter()
+            .find(|m| {
+                m.body["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains("recovered update"))
+            })
+    });
+    let content = posted.body["content"].as_str().unwrap();
+    assert!(
+        content.contains("-# 첨부하지 못한 파일 12개(워커 PC 파일은 첨부할 수 없음)"),
+        "{content}"
+    );
+    hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({ "key": "w-att-4" })).unwrap();
+        (rows[0]["relay"] == "posted").then_some(())
+    });
+    hub.stop();
+}
+
+#[test]
+fn worker_unposted_progress_recovery_holds_omitted_count_for_cataly() {
+    let thread = format!("discord:{THREAD}");
+    let (_fake, mut hub, _w, _hub_id, rec) = setup_worker_thread_hub(
+        "[hub]\nlanguage = \"en\"\n[cataly]\nmodel = \"fake/chat\"\nautostart = false\nwork_threads = \"cataly\"\n",
+        "w-att-5",
+        Some(&thread),
+    );
+    let run = rec["run_id"].as_str().unwrap().to_string();
+    hub.stop();
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.execute(
+        "INSERT INTO reports (key, number, run_id, at_ms, kind, text, summary, evidence, new_items, relay) \
+         VALUES ('w-att-5', 1, ?1, 1, 'progress', 'recovered held', NULL, ?2, 0, 'not posted')",
+        rusqlite::params![
+            run,
+            json!({
+                "files": [],
+                "calls": [],
+                "attach": [],
+                "omitted_count": 12,
+                "needs": "cataly"
+            })
+            .to_string(),
+        ],
+    )
+    .unwrap();
+    drop(db);
+    start(&mut hub);
+    hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({ "key": "w-att-5" })).unwrap();
+        (rows[0]["relay"] == "held: Cataly's thread").then_some(())
+    });
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let body: String = hub.until(WAIT, || {
+        db.query_row(
+            "SELECT COALESCE(body, '') FROM events WHERE kind = 'work.message' AND subject = 'w-att-5' \
+             AND instr(COALESCE(body, ''), 'recovered held') > 0 ORDER BY id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .ok()
+    });
+    assert!(
+        body.contains("-# not attached (12 worker PC file(s) cannot be attached)"),
+        "{body}"
+    );
+    hub.stop();
+}

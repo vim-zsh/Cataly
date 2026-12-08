@@ -282,14 +282,21 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 
 64. A lane's report may name files to attach (`attach`, relative to its working directory or absolute). They go
     with the report's thread post, as Discord attachments on its last part (images show inline). A lane without a
-    Discord thread, or one on a worker PC, is refused. A held report posts no files.
-65. Each file is checked when named, all or nothing (one refused file refuses the report or the answer, nothing
+    Discord thread is refused when local. A lane on a worker PC omits its attachments, records and surfaces only
+    the omitted count as not attached in the report answer, thread post and held notice (without reading files or
+    storing or posting filenames), and keeps the report and `needs` under the lane's normal thread routing
+    (including `work_threads = "cataly"` and threadless lanes). When the omitted-count line itself conflicts with
+    `[outgoing]` rules while the report body passes, the thread post omits that line so the report still posts.
+    A held report posts no files.
+65. For local attachments (`lane` on this machine and `lead` `answer`, including `report-file:` references), each
+    file is checked when named, all or nothing (one refused file refuses the report or the answer, nothing
     stored): at most 10 regular files, together at most 24 MiB; inside a directory the session may post from (a
     lane: its working directory and worktrees; the lead: its working directory and the working directories and
     worktrees of the open lanes on this machine) before and after resolving symlinks; no hidden, secret-, token-,
     credential- or private-named or dependency directory part below it; a kind on the allow list (images, PDF,
     web page, style, script, JSON, Markdown, text, CSV, audio, video, fonts); text kinds free of secret-shaped
-    strings. The canonical paths are stored.
+    strings; their canonical paths are stored. Worker PC reports do not read, validate on disk, store or post
+    filenames, or upload files; they record only the omitted attachment count.
 66. At post time each file is read and checked again; one that went away or fails a check now is left out and
     named under the text. A report with files that posts at once answers when stored and posts on its own task.
 67. The lead's `answer` may name files (`attach`) only on Discord and only when the message it answers is the

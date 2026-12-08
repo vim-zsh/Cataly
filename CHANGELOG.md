@@ -4,6 +4,9 @@
 
 ### Changes
 
+- Reports from a remote worker work session with `attach` no longer fail before saving: the hub
+  omits the attachments, records and surfaces only the omitted count, and keeps the report and
+  `needs` under the thread's normal routing without storing or posting remote filenames.
 - `cataly status stats --json` shows where an answer's time goes, per relay (`discord_answer`,
   `telegram_answer`, `slack_answer`): one read of the waiting answers, one lookup of the room an
   answer goes to, one part's post, and an answer stored to its first part's post stored. Nothing

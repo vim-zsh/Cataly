@@ -706,7 +706,8 @@ masked, as in the hub's other posts. A turn that made a report posts only the re
 `To attach with op answer` list for the `attach` field of a normal Discord answer to the owner's
 own message. Omitting them posts no files. These references are not snapshots: files must still
 exist and pass the normal answer checks in a currently allowed directory. Remote worker PCs cannot
-attach files.
+attach files; reports with attachments from a worker omit them, record only the omitted count, and
+keep the report and `needs` under the thread's normal routing.
 
 On `submit`, Cataly runs the work session's proof in its working directory. For a command, set `argv` and
 optionally `expected_exit` (default 0), `pattern` (a regular expression on stdout), and `timeout`
